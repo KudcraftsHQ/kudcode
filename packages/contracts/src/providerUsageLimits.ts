@@ -43,6 +43,18 @@ export const ServerProviderResetCredits = Schema.Struct({
 });
 export type ServerProviderResetCredits = typeof ServerProviderResetCredits.Type;
 
+/** When the subscription next charges, so users can plan payments across accounts. */
+export const ServerProviderBilling = Schema.Struct({
+  /** The next charge, or the end of a subscription that will not renew. */
+  renewsAt: Schema.optional(IsoDateTime),
+  /** Derived from the subscription's start day rather than reported by the provider. */
+  estimated: Schema.optional(Schema.Boolean),
+  willRenew: Schema.optional(Schema.Boolean),
+  /** The last charge failed or awaits payment confirmation. */
+  pastDue: Schema.optional(Schema.Boolean),
+});
+export type ServerProviderBilling = typeof ServerProviderBilling.Type;
+
 /** Clear bars for unavailable accounts; retain last good bars after a failed probe. */
 export const ServerProviderUsageLimits = Schema.Struct({
   checkedAt: IsoDateTime,
@@ -51,6 +63,7 @@ export const ServerProviderUsageLimits = Schema.Struct({
   zeroSpendCap: Schema.optional(Schema.Boolean),
   credentialFingerprint: Schema.optional(TrimmedNonEmptyString),
   resetCredits: Schema.optional(ServerProviderResetCredits),
+  billing: Schema.optional(ServerProviderBilling),
   externalUsage: Schema.optional(
     Schema.Struct({
       label: TrimmedNonEmptyString,

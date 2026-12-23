@@ -1,9 +1,11 @@
 import {
   CHATGPT_USAGE_URL,
+  collectBillingEntries,
   collectLimitAccounts,
   collectLimitPools,
   displayLimitWindows,
   type LimitAccount,
+  type LimitBillingEntry,
   type LimitPool,
   type LimitPoolMember,
   type LimitPoolWindow,
@@ -14,7 +16,7 @@ import {
 import { T, useGT, useMessages } from "gt-react";
 import type { Popover as PopoverPrimitive } from "@base-ui/react/popover";
 import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
-import { AlertTriangleIcon, ExternalLinkIcon, TicketIcon } from "lucide-react";
+import { AlertTriangleIcon, CalendarClockIcon, ExternalLinkIcon, TicketIcon } from "lucide-react";
 import {
   createContext,
   Fragment,
@@ -29,7 +31,7 @@ import {
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatUpcomingDate, formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
@@ -123,6 +125,32 @@ function AccountName({
   );
 }
 
+/** "Renews Mon, Jan 4 · in 12 days", split so rows and lists can lay it out their own way. */
+function useBillingCopy(
+  billing: LimitBillingEntry["billing"] | undefined,
+  now: number,
+): { readonly label: string; readonly date: string | null; readonly when: string | null } | null {
+  const gt = useGT();
+  if (!billing) return null;
+  const date = billing.renewsAt ? formatUpcomingDate(billing.renewsAt, now) : null;
+  const label =
+    billing.willRenew === false
+      ? gt("Ends", { $context: "a subscription that will not renew ends on a date" })
+      : gt("Renews", { $context: "when a subscription next charges" });
+  const when = !date
+    ? null
+    : date.days <= 0
+      ? gt("today")
+      : date.days === 1
+        ? gt("tomorrow")
+        : gt("{days, plural, one {in # day} other {in # days}}", { days: date.days });
+  return {
+    label,
+    date: date ? `${billing.estimated ? "~" : ""}${date.label}` : null,
+    when,
+  };
+}
+
 function Row({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   return (
     <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
@@ -153,6 +181,7 @@ function SegmentPopover({
   const remaining = remainingPercent(window);
   const timeLeft = paceRemainingPercent(window, now);
   const resetsIn = formatResetsIn(window, now, m, "in");
+  const billingCopy = useBillingCopy(account.limits.billing, now);
   const where =
     account.environments.length > 0
       ? account.environments.map((environment) => environment.label).join(", ")
@@ -183,6 +212,17 @@ function SegmentPopover({
       <div className="flex flex-col gap-1 border-t border-border/60 pt-2.5">
         {account.plan ? (
           <Row label={gt("Plan", { $context: "subscription plan" })}>{account.plan}</Row>
+        ) : null}
+        {billingCopy ? (
+          <Row label={billingCopy.label}>
+            {[
+              billingCopy.date ?? gt("No date reported"),
+              billingCopy.when,
+              account.limits.billing?.pastDue ? gt("Payment due") : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </Row>
         ) : null}
         {where ? (
           <Row
@@ -671,6 +711,90 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
   );
 }
 
+function BillingRow({ entry, now }: { readonly entry: LimitBillingEntry; readonly now: number }) {
+  const { account, billing } = entry;
+  const gt = useGT();
+  const copy = useBillingCopy(billing, now);
+  const providerLabel = providerClients.get(account.driver)?.label ?? String(account.driver);
+  const detail = [account.email ? account.displayName : null, account.plan]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <li className="flex items-center gap-3 px-3 py-2">
+      <ProviderInstanceIcon
+        driverKind={account.driver}
+        displayName={providerLabel}
+        indicatorBackground="var(--background)"
+        className="size-5 shrink-0"
+        iconClassName="size-4 text-foreground/80"
+      />
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+        {account.email ? (
+          <span className="flex min-w-0 items-center gap-1.5 text-sm">
+            <AccountChip email={account.email} />
+            <RedactedSensitiveText
+              value={account.email}
+              ariaLabel={gt("Toggle account email visibility")}
+              revealTooltip={gt("Click to reveal email")}
+              hideTooltip={gt("Click to hide email")}
+              className="min-w-0 truncate"
+            />
+          </span>
+        ) : (
+          <span className="truncate text-sm text-foreground">
+            {account.displayName ?? providerLabel}
+          </span>
+        )}
+        {detail ? <span className="truncate text-xs text-muted-foreground">{detail}</span> : null}
+      </div>
+      <div className="flex shrink-0 flex-col items-end gap-0.5 text-end">
+        <span className="text-sm font-medium text-foreground tabular-nums">
+          {copy?.date ?? gt("No date reported")}
+        </span>
+        <span
+          className={cn(
+            "text-xs tabular-nums",
+            billing.pastDue ? "text-destructive" : "text-muted-foreground",
+          )}
+        >
+          {billing.pastDue
+            ? gt("Payment due")
+            : [copy?.label, copy?.when].filter(Boolean).join(" ")}
+        </span>
+      </div>
+    </li>
+  );
+}
+
+/** Every account's next charge in one list, soonest first, to plan payments across them. */
+function BillingSection({
+  entries,
+  now,
+}: {
+  readonly entries: readonly LimitBillingEntry[];
+  readonly now: number;
+}) {
+  if (entries.length === 0) return null;
+  return (
+    <section className="flex flex-col gap-3">
+      <h2 className="flex items-center gap-2 text-sm font-medium text-foreground">
+        <CalendarClockIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+        <T context="when subscriptions next charge">Billing</T>
+      </h2>
+      <ul className="flex flex-col divide-y divide-border/60 rounded-lg border border-border/60">
+        {entries.map((entry) => (
+          <BillingRow key={entry.account.key} entry={entry} now={now} />
+        ))}
+      </ul>
+      {entries.some((entry) => entry.billing.estimated) ? (
+        <p className="text-xs text-muted-foreground">
+          <T>~ Estimated from the day the subscription started, assuming monthly billing.</T>
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 export function UsageLimitsPooled({
   presentations,
   now,
@@ -682,12 +806,17 @@ export function UsageLimitsPooled({
   const m = useMessages();
   const [segmentPopover] = useState(() => PopoverCreateHandle<SegmentPayload>());
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
-  const pools = collectLimitPools(collectLimitAccounts(presentations), now);
+  const accounts = collectLimitAccounts(presentations);
+  const pools = collectLimitPools(accounts, now);
+  const billing = collectBillingEntries(accounts);
   const notices = collectLimitNotices(presentations, m);
   const externalLinks = collectExternalUsageLinks(presentations, m);
   return (
     <div className="flex flex-col gap-8">
-      {pools.length === 0 && notices.length === 0 && externalLinks.length === 0 ? (
+      {pools.length === 0 &&
+      notices.length === 0 &&
+      externalLinks.length === 0 &&
+      billing.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           <T>No provider on the selected environments reports subscription limits.</T>
         </p>
@@ -712,6 +841,7 @@ export function UsageLimitsPooled({
           ) : null
         }
       </Popover>
+      <BillingSection entries={billing} now={now} />
       {externalLinks.map((link) => (
         <section
           key={link.url}

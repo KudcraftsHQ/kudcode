@@ -2,6 +2,7 @@ import {
   ProviderDriverKind,
   UsageLimitSourceError,
   type ProviderConsumeResetCreditResult,
+  type ServerProviderBilling,
   type UsageLimitSourceAccount,
   type UsageLimitSourceConfig,
 } from "@t3tools/contracts";
@@ -32,6 +33,15 @@ import {
   makeUnavailableUsageLimits,
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
+import {
+  BILLING_TTL_MS,
+  CLAUDE_PROFILE_URL,
+  chatGptSubscriptionUrl,
+  chatGptSubscriptionToBilling,
+  claudeProfileToBilling,
+  decodeChatGptSubscription,
+  decodeClaudeProfile,
+} from "./subscriptionBilling.ts";
 
 /** A hub with its management key already read from wherever the setting keeps it. */
 export interface CliproxyHub {
@@ -216,6 +226,15 @@ interface HubProvider {
     readonly call: HubCall;
     readonly checkedAt: string;
   }) => Effect.Effect<HubReading, UsageLimitSourceError | Schema.SchemaError, Digest.Digest>;
+  /** When the account next charges; optional, and read far less often than usage. */
+  readonly billing?: (input: {
+    readonly account: AuthFile;
+    readonly call: HubCall;
+    readonly now: number;
+  }) => Effect.Effect<
+    ServerProviderBilling | undefined,
+    UsageLimitSourceError | Schema.SchemaError
+  >;
 }
 
 const listedIdentity = (account: AuthFile) => ({
@@ -293,6 +312,15 @@ const CODEX_HUB: HubProvider = {
       },
     };
   }),
+  billing: ({ account, call }) => {
+    const accountId = account.id_token?.chatgpt_account_id?.trim();
+    return accountId
+      ? call(chatGptSubscriptionUrl(accountId)).pipe(
+          Effect.flatMap(decodeChatGptSubscription),
+          Effect.map(chatGptSubscriptionToBilling),
+        )
+      : Effect.undefined;
+  },
 };
 
 const GROK_CLI_VERSION = "1.0.77";
@@ -343,6 +371,11 @@ const HUB_PROVIDERS = new Map<string, HubProvider>([
           }).limits,
         };
       }),
+      billing: ({ call, now }) =>
+        call(CLAUDE_PROFILE_URL).pipe(
+          Effect.flatMap(decodeClaudeProfile),
+          Effect.map((profile) => claudeProfileToBilling(profile, now)),
+        ),
     },
   ],
   [
@@ -407,6 +440,11 @@ export const makeCliproxyApi = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
+  // Keyed by hub and account; a failed read keeps the last good date until the next try.
+  const billingCache = new Map<
+    string,
+    { readonly readAt: number; readonly billing: ServerProviderBilling | undefined }
+  >();
 
   const management = Effect.fn("CliproxyApi.management")(function* (
     hub: CliproxyHub,
@@ -480,6 +518,23 @@ export const makeCliproxyApi = Effect.gen(function* () {
     return response.body;
   });
 
+  const cachedBilling = Effect.fn("CliproxyApi.cachedBilling")(function* (
+    hub: CliproxyHub,
+    account: AuthFile,
+    call: HubCall,
+    read: NonNullable<HubProvider["billing"]>,
+  ) {
+    const key = `${hub.url}\0${account.id}`;
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    const cached = billingCache.get(key);
+    if (cached && now - cached.readAt < BILLING_TTL_MS) return cached.billing;
+    // Billing only decorates the usage read, so a slow answer must not hold it up.
+    const fresh = yield* read({ account, call, now }).pipe(Effect.timeoutOption("5 seconds"));
+    if (Option.isNone(fresh)) return cached?.billing;
+    billingCache.set(key, { readAt: now, billing: fresh.value });
+    return fresh.value;
+  });
+
   const readAccount = Effect.fn("CliproxyApi.readAccount")(function* (
     hub: CliproxyHub,
     account: AuthFile,
@@ -488,23 +543,35 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     const call: HubCall = (url, data) =>
       apiCall(hub, account, provider.header(account, platform, architecture), url, data);
-    const reading = yield* provider.read({ account, call, checkedAt }).pipe(
-      Effect.provideService(Digest.Digest, digest),
-      Effect.catch((error) =>
-        Effect.succeed({
-          ...listedIdentity(account),
-          usageLimits: makeUnavailableUsageLimits({
-            checkedAt,
-            reason: "probeFailed",
-            // Source-error details are already credential-free (status codes only).
-            message: isUsageLimitSourceError(error)
-              ? error.detail
-              : "The hub could not read this account's usage.",
-          }),
-        }),
-      ),
+    const readBilling = provider.billing;
+    const [billing, reading] = yield* Effect.all(
+      [
+        readBilling
+          ? cachedBilling(hub, account, call, readBilling).pipe(
+              Effect.orElseSucceed(() => undefined),
+            )
+          : Effect.undefined,
+        provider.read({ account, call, checkedAt }).pipe(
+          Effect.provideService(Digest.Digest, digest),
+          Effect.catch((error) =>
+            Effect.succeed<HubReading>({
+              ...listedIdentity(account),
+              usageLimits: makeUnavailableUsageLimits({
+                checkedAt,
+                reason: "probeFailed",
+                // Source-error details are already credential-free (status codes only).
+                message: isUsageLimitSourceError(error)
+                  ? error.detail
+                  : "The hub could not read this account's usage.",
+              }),
+            }),
+          ),
+        ),
+      ],
+      { concurrency: 2 },
     );
-    return { id: account.id, driver: provider.driver, ...reading };
+    const usageLimits = billing ? { ...reading.usageLimits, billing } : reading.usageLimits;
+    return { id: account.id, driver: provider.driver, ...reading, usageLimits };
   });
 
   const readAccounts = Effect.fn("CliproxyApi.readAccounts")(function* (

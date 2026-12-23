@@ -325,6 +325,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
   const creditSources = new Map<string, LimitAccount>();
   const hubRedeems = new Map<string, LimitAccount>();
   const planSources = new Map<string, LimitAccount>();
+  const billingSources = new Map<string, LimitAccount>();
   const merge = (key: string, next: LimitAccount) => {
     // Prefer hub redemption to clear its routing cooldown too; displayed balance still follows the freshest read.
     const previousHub = hubRedeems.get(key);
@@ -351,6 +352,15 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     ) {
       planSources.set(key, next);
     }
+    // Only some reads carry a billing date (a hub reads it, a native probe may not), so keep the freshest.
+    const previousBilling = billingSources.get(key);
+    if (
+      next.limits.billing &&
+      (!previousBilling ||
+        Date.parse(next.limits.checkedAt) > Date.parse(previousBilling.limits.checkedAt))
+    ) {
+      billingSources.set(key, next);
+    }
     const previous = accounts.get(key);
     if (!previous) {
       accounts.set(key, next);
@@ -366,6 +376,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     ];
     const winner = fresher ? next : previous;
     const creditSource = creditSources.get(key);
+    const billing = billingSources.get(key)?.limits.billing;
     // A hub e-mail names the account better than the driver's default instance name.
     const hubEmail = [previous, next].some(
       (account) => account.environments.length === 0 && account.email,
@@ -390,6 +401,7 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
         ...(creditSource?.limits.resetCredits
           ? { resetCredits: creditSource.limits.resetCredits }
           : { resetCredits: undefined }),
+        ...(billing ? { billing } : {}),
       },
     });
   };
@@ -449,6 +461,28 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     }
   }
   return [...accounts.values()];
+}
+
+export interface LimitBillingEntry {
+  readonly account: LimitAccount;
+  readonly billing: NonNullable<ServerProviderUsageLimits["billing"]>;
+}
+
+/** Accounts that report when they next charge, soonest first. */
+export function collectBillingEntries(
+  accounts: readonly LimitAccount[],
+): readonly LimitBillingEntry[] {
+  return accounts
+    .flatMap((account) =>
+      account.limits.billing ? [{ account, billing: account.limits.billing }] : [],
+    )
+    .sort((a, b) => {
+      // Accounts without a date go last; Infinity - Infinity would be NaN.
+      if (!a.billing.renewsAt || !b.billing.renewsAt) {
+        return Number(!a.billing.renewsAt) - Number(!b.billing.renewsAt);
+      }
+      return Date.parse(a.billing.renewsAt) - Date.parse(b.billing.renewsAt);
+    });
 }
 
 /** Hub accounts whose read failed and that no other report shows as a row, with their names. */

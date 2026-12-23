@@ -311,6 +311,24 @@ export function formatUpcomingTimestamp(
   return `${formatNumericDate(date, targetDay.year === today.year, timeZone)} ${time}`;
 }
 
+/** A day without its time ("Mon, Jan 4"), and how many calendar days away it is. */
+export function formatUpcomingDate(
+  isoDate: string,
+  nowMs: number = Date.now(),
+): { readonly label: string; readonly days: number } | null {
+  const date = parseTimestampDate(isoDate);
+  if (!date) return null;
+  const today = calendarDay(new Date(nowMs), undefined);
+  const target = calendarDay(date, undefined);
+  const label = new Intl.DateTimeFormat(timestampLocale, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(target.year === today.year ? {} : { year: "numeric" }),
+  }).format(date);
+  return { label, days: target.index - today.index };
+}
+
 /** `label` is the whole phrase ("5m ago"); `value` and `suffix` split it for styled layouts. */
 type RelativeTimeParts = { value: string; suffix: string | null; label: string };
 export type RelativeTimeState =
