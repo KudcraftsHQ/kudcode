@@ -6,6 +6,7 @@ import type {
   UsageLimitSourceSnapshots,
 } from "@t3tools/contracts";
 import {
+  collectBillingEntries,
   type LimitPace,
   type LimitPoolWindow,
   paceOf,
@@ -24,6 +25,8 @@ import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import { formatBillingCopy } from "../usage/billingCopy";
+import { accountInitials } from "../usage/UsageLimitsPooled";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { nextPoolReset, poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
@@ -75,6 +78,26 @@ export function ThreadDetailsUsage({
         ) : (
           <InstanceRows limits={resolved.limits} now={now} />
         )}
+        <BillingRow
+          entries={
+            resolved.kind === "pool"
+              ? collectBillingEntries([
+                  ...new Map(
+                    resolved.windows.flatMap((window) =>
+                      window.members.map(({ account }) => [account.key, account] as const),
+                    ),
+                  ).values(),
+                ]).map(({ account, billing }) => ({
+                  key: account.key,
+                  name: account.email ? accountInitials(account.email) : account.displayName,
+                  billing,
+                }))
+              : resolved.limits.billing
+                ? [{ key: "instance", name: null, billing: resolved.limits.billing }]
+                : []
+          }
+          now={now}
+        />
       </div>
     </ThreadDetailsSection>
   );
@@ -271,6 +294,58 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
           {sourceLabels.length > 0 ? (
             <span className="text-muted-foreground">
               {gt("From {sources}", { sources: sourceLabels.join(", ") })}
+            </span>
+          ) : null}
+        </>
+      }
+    />
+  );
+}
+
+/** When the account, or each pooled account, next charges; the row shows the soonest. */
+function BillingRow({
+  entries,
+  now,
+}: {
+  readonly entries: ReadonlyArray<{
+    readonly key: string;
+    readonly name: string | null;
+    readonly billing: NonNullable<ServerProviderUsageLimits["billing"]>;
+  }>;
+  readonly now: number;
+}) {
+  const gt = useGT();
+  const [next] = entries;
+  if (!next) return null;
+  const nextCopy = formatBillingCopy(next.billing, now, gt);
+  return (
+    <UsageRow
+      label={gt("Billing", { $context: "when subscriptions next charge" })}
+      fill={null}
+      tone={entries.some((entry) => entry.billing.pastDue) ? "warning" : null}
+      value={nextCopy?.date ?? gt("No date reported")}
+      opensUsage
+      tooltip={
+        <>
+          {entries.map((entry) => {
+            const copy = formatBillingCopy(entry.billing, now, gt);
+            const line = [
+              copy?.label,
+              copy?.date ?? gt("No date reported"),
+              copy?.when,
+              entry.billing.pastDue ? gt("Payment due") : null,
+            ]
+              .filter(Boolean)
+              .join(" · ");
+            return (
+              <span key={entry.key} className="text-foreground tabular-nums">
+                {entry.name ? `${entry.name}: ${line}` : line}
+              </span>
+            );
+          })}
+          {entries.some((entry) => entry.billing.estimated) ? (
+            <span className="text-muted-foreground">
+              {gt("~ Estimated from the day the subscription started, assuming monthly billing.")}
             </span>
           ) : null}
         </>

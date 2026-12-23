@@ -31,7 +31,7 @@ import {
 import { ensureLocalApi } from "../../localApi";
 import { usePrimarySettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
-import { formatUpcomingDate, formatUpcomingTimestamp } from "../../timestampFormat";
+import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { RedactedSensitiveText } from "../settings/RedactedSensitiveText";
@@ -39,6 +39,7 @@ import { Button } from "../ui/button";
 import { OpenAI } from "../Icons";
 import { Alert, AlertTitle } from "../ui/alert";
 import { Popover, PopoverCreateHandle, PopoverPopup, PopoverTrigger } from "../ui/popover";
+import { formatBillingCopy } from "./billingCopy";
 import { PaceIcon, ResetCreditDialog, barColor, usePaceMark, useResetCredit } from "./UsageLimits";
 import {
   collectExternalUsageLinks,
@@ -48,7 +49,7 @@ import {
   resetCreditChoices,
 } from "@t3tools/shared/usageLimitsCopy";
 
-function accountInitials(email: string): string {
+export function accountInitials(email: string): string {
   const [local = "", domain = ""] = email.split("@");
   return `${local[0] ?? ""}${domain[0] ?? ""}`.toUpperCase() || "?";
 }
@@ -125,32 +126,6 @@ function AccountName({
   );
 }
 
-/** "Renews Mon, Jan 4 · in 12 days", split so rows and lists can lay it out their own way. */
-function useBillingCopy(
-  billing: LimitBillingEntry["billing"] | undefined,
-  now: number,
-): { readonly label: string; readonly date: string | null; readonly when: string | null } | null {
-  const gt = useGT();
-  if (!billing) return null;
-  const date = billing.renewsAt ? formatUpcomingDate(billing.renewsAt, now) : null;
-  const label =
-    billing.willRenew === false
-      ? gt("Ends", { $context: "a subscription that will not renew ends on a date" })
-      : gt("Renews", { $context: "when a subscription next charges" });
-  const when = !date
-    ? null
-    : date.days <= 0
-      ? gt("today")
-      : date.days === 1
-        ? gt("tomorrow")
-        : gt("{days, plural, one {in # day} other {in # days}}", { days: date.days });
-  return {
-    label,
-    date: date ? `${billing.estimated ? "~" : ""}${date.label}` : null,
-    when,
-  };
-}
-
 function Row({ label, children }: { readonly label: string; readonly children: ReactNode }) {
   return (
     <div className="grid grid-cols-[4.5rem_minmax(0,1fr)] gap-x-3">
@@ -181,7 +156,7 @@ function SegmentPopover({
   const remaining = remainingPercent(window);
   const timeLeft = paceRemainingPercent(window, now);
   const resetsIn = formatResetsIn(window, now, m, "in");
-  const billingCopy = useBillingCopy(account.limits.billing, now);
+  const billingCopy = formatBillingCopy(account.limits.billing, now, gt);
   const where =
     account.environments.length > 0
       ? account.environments.map((environment) => environment.label).join(", ")
@@ -714,7 +689,7 @@ function PoolSection({ pool, now }: { readonly pool: LimitPool; readonly now: nu
 function BillingRow({ entry, now }: { readonly entry: LimitBillingEntry; readonly now: number }) {
   const { account, billing } = entry;
   const gt = useGT();
-  const copy = useBillingCopy(billing, now);
+  const copy = formatBillingCopy(billing, now, gt);
   const providerLabel = providerClients.get(account.driver)?.label ?? String(account.driver);
   const detail = [account.email ? account.displayName : null, account.plan]
     .filter(Boolean)
